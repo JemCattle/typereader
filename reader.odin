@@ -36,20 +36,32 @@ load_text :: proc(path: string) -> (string, text_save) {
 	}
 	save_data, save_err := os.read_entire_file(save_path, context.allocator)
 	if save_err != nil {
-		fmt.eprintfln("Failed to load text save data. Error type: %v", read_err)
+		fmt.eprintfln("Failed to load text save data. Error type: %v", save_err)
 		fmt.println("Starting with blank save data.")
 		return text, save
 	}
-	defer delete(data)
-	return text, save
+	unmarshaled_save : text_save
+	unmarshal_err := json.unmarshal(save_data, &unmarshaled_save)
+	if unmarshal_err != nil {
+			fmt.eprintfln("Failed to unmarshal text save data. Error type: %v", unmarshal_err)
+			fmt.println("Starting with blank save data.")
+			return text, save
+	}
+	if save.len == unmarshaled_save.len {
+		return text, unmarshaled_save 
+	} else {
+		return text, save
+	}
 }
 
+
 save_text :: proc(save: text_save) {
-	path := save.path
+	path : str8.String
+	str8.init(&path, save.path)
 	save_path : string
-	for i := len(path) - 1; ; i -= 1 {
-		if path[i] == '.' {
-			save_path = fmt.tprintf("%v%v", path[:i], ".json")
+	for i := str8.len(&path) - 1; i >= 0 ; i -= 1 {
+		if str8.at(&path, i) == '.' {
+			save_path = fmt.tprintf("%v%v", str8.slice(&path, 0, i), ".json")
 		}
 	}
 	json_save, err := json.marshal(save)
@@ -57,10 +69,9 @@ save_text :: proc(save: text_save) {
 		fmt.eprintfln("Unable to marshal JSON: %v", err)
 		return
 	}
-	
 	// fmt.println("JSON:")
-	// fmt.printfln("%s", json_data)
-	// fmt.printfln("Writing: %s", path)
+	// fmt.printfln("%v", json_save)
+	fmt.printfln("Writing: %s", str8.to_string(&path))
 	werr := os.write_entire_file(save_path, json_save)
 	if werr != nil {
 		fmt.eprintfln("Unable to write file: %v", werr)
@@ -135,97 +146,84 @@ write_line :: proc(line: string) {
 }
 
 
-typing :: proc(r: ^map[bigram]bigram_stats, txt: string, save: text_save) {
+typing :: proc(r: ^map[bigram]bigram_stats, txt: string, save: ^text_save) {
 	rcs.enable_raw_mode()
 	defer rcs.disable_raw_mode()
+	
 	stream := os.to_stream(os.stdin)
 	prev_char : rune
 	timer : time.Stopwatch
 	running := true
-	loc := save.loc
+	loc := save^.loc
 	utxt : str8.String
 	str8.init(&utxt, txt)
+	cursor_buf : [ansi.CURSOR_SEQUENCE_BUF_MAX]u8
 	
-	for ; loc < save.len; {
+	fmt.print(ansi.clear_screen())
+	fmt.print(ansi.move_cursor(cursor_buf[:], 1, 1))
+outer: for ; loc < save^.len; {
 		curr_line, next_loc := clip_line(str8.slice(&utxt, loc, loc + LINE_LEN),loc)
-		us : str8.String
-		str8.init(&us, curr_line)
+		cl : str8.String
+		str8.init(&cl, curr_line)
 		line_loc := 0
-		cursor_buf : [ansi.CURSOR_SEQUENCE_BUF_MAX]u8
 		write_line(curr_line)
 		fmt.print(ansi.move_cursor_previous_line(cursor_buf[:], 1))
-		for line_loc := 0 ; line_loc < str8.len(curr_line); {
-			
-		}
-	}
-	
-	/*
-	for running {
-		char, _, err := io.read_rune(stream)
-		if err != nil {
-			fmt.eprintfln("Read error: %v", err)
-			break
-		}
-		if prev_char == '\e' && char == '\e' {
-			running = false
-			time.stopwatch_reset(&timer)
-			fmt.print("\r\nExiting")
-			break
-		}
-		loc_char := str8.at(&us, line_loc)
-		check = true if valid_char(loc_char) && check else false
-		if check {
-			switch char {
-			case loc_char: 
-				fmt.print(char)
-				line_loc += 1
-				c_loc += 1
-			case ' ' ..='~':
-				fmt.print(ansi.color(char, ansi.BG_RED))
-				check = false
-				c_loc += 1
-			case:
-				check = false
+		sync := 0
+		for line_loc := 0 ; line_loc < str8.len(&cl); {
+			char, _, err := io.read_rune(stream)
+			if err != nil {
+				fmt.eprintfln("Read error: %v", err)
+				break outer
 			}
-		} else if c_loc > line_loc {
-			switch char {
-			case '\b', 0x7f:
-				fmt.print("\b")
-				fmt.print(ansi.color(str8.at(&us, c_loc), ansi.BG_DEFAULT + ":" + ansi.FG_BRIGHT_BLACK))
-				fmt.print(ansi.move_cursor_backward(cursor_buf[:], 1))
-				c_loc -= 1
-				check = true if c_loc == line_loc else false
-			case ' ' ..='~':
-				fmt.print(ansi.color(char, ansi.BG_RED+ ":" + ansi.FG_BLACK))
-				c_loc += 1
-				check = false
+			if prev_char == 0x1B && char == 0x1B {
+				running = false
+				time.stopwatch_reset(&timer)
+				fmt.println("\n\rExiting")
+				break outer
 			}
-			check = true if c_loc == line_loc else false
-		}
-		if line_loc == str8.len(&us) {
-			loc = next_loc
-			curr_line, next_loc = clip_line(str8.slice(&utxt, loc, loc + LINE_LEN),loc)
-			fmt.print("\r")
-			write_line(curr_line)
-			fmt.print(ansi.move_cursor_previous_line(cursor_buf[:], 1))
-			line_loc, c_loc = 0, 0
-		}
-		if prev_char != 0 {
-			interval := time.stopwatch_duration(timer)
-			key := bigram{prev_char, char}
-			record, ok := r[key]
-			temp : bigram_stats
-			if !ok {
-				temp.avg_interval, temp.count = interval, 1
-				r[key] = temp
+			curr_rune := str8.at(&cl, line_loc)
+			if sync == 0 {
+				switch {
+				case !valid_char(curr_rune), char == curr_rune:
+					fmt.print(curr_rune)
+					line_loc += 1
+				case valid_char(char):
+					fmt.print(ansi.color(char, ansi.BG_RED + ";" + ansi.FG_BLACK))
+					sync += 1
+				}
 			} else {
-				temp.avg_interval = (record.avg_interval * time.Duration(record.count) + interval) / time.Duration(record.count + 1)
-				temp.count = record.count + 1
+				switch {
+				case char == '\b', char == 0x7f:
+					fmt.print(ansi.BS)
+					fmt.print(ansi.color(str8.at(&cl, line_loc + sync - 1), ansi.BG_DEFAULT + ";" + ansi.FG_BRIGHT_BLACK))
+					fmt.print(ansi.move_cursor_backward(cursor_buf[:], 1))
+					sync -= 1
+				case valid_char(char):
+					fmt.print(ansi.color(char, ansi.BG_RED + ";" + ansi.FG_BLACK))
+					sync += 1
+				}
 			}
-			r[key] = temp
-			time.stopwatch_reset(&timer)
+			if prev_char != 0 {
+				interval := time.stopwatch_duration(timer)
+				key := bigram{prev_char, char}
+				record, ok := r[key]
+				temp : bigram_stats
+				if !ok {
+					temp.avg_interval, temp.count = interval, 1
+					r[key] = temp
+				} else {
+					temp.avg_interval = (record.avg_interval * time.Duration(record.count) + interval) / time.Duration(record.count + 1)
+					temp.count = record.count + 1
+				}
+				r[key] = temp
+				time.stopwatch_reset(&timer)
+			}
+			prev_char =  char
+			time.stopwatch_start(&timer)
 		}
-		prev_char =  char
-		time.stopwatch_start(&timer)
-	} */
+		loc = next_loc
+		fmt.print("\n\r")
+	}
+	save^.loc = loc
+	save_text(save^)
 }
